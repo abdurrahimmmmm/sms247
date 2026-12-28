@@ -44,8 +44,8 @@ PORT = int(os.getenv("PORT", "10000"))
 
 PANEL_LOGIN_URL = os.getenv("https://imssms.org/login", "https://imssms.org/login").strip()
 PANEL_SMS_URL = os.getenv("https://imssms.org/cdrs", "").strip()
-PANEL_USER = os.getenv(Sandra123", "").strip()
-PANEL_PASS = os.getenv("Sandra123", "").strip()
+PANEL_USER = os.getenv("PANEL_USER", "Sandra123").strip()
+PANEL_PASS = os.getenv("PANEL_PASS", "Sandra123").strip()
 PANEL_POLL_INTERVAL = int(os.getenv("PANEL_POLL_INTERVAL", "5"))
 
 _raw_admins = os.getenv("ADMIN_IDS", "6386789211,7730803991")
