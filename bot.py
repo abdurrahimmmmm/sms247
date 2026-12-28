@@ -1,7 +1,9 @@
 import asyncio
+import hashlib
 import io
 import os
 import re
+import time
 from aiohttp import web
 import aiohttp
 from telegram import (
@@ -32,12 +34,19 @@ DATABASE_URL = (os.getenv("DATABASE_URL") or DEFAULT_DATABASE_URL).strip()
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "Sms247_Sec_9821").strip()
 BRAND_NAME = os.getenv("BRAND_NAME", "SMS 247").strip()
 OTP_GROUP_URL = os.getenv("OTP_GROUP_URL", "https://t.me/+0g90OGMJiZA0OGVl").strip()
+OTP_GROUP_CHAT_ID = int((os.getenv("-1003427311201") or "0").strip() or "0")
 CONTACT_HANDLE = os.getenv("CONTACT_HANDLE", "@Ktrahim99").strip()
 BANNER_URL = (
     os.getenv("BANNER_URL")
     or "https://raw.githubusercontent.com/jdjik/sms247/main/banner.jpg"
 ).strip()
 PORT = int(os.getenv("PORT", "10000"))
+
+PANEL_LOGIN_URL = os.getenv("PANEL_LOGIN_URL", "https://imssms.org/login").strip()
+PANEL_SMS_URL = os.getenv("PANEL_SMS_URL", "https://imssms.org/cdrs").strip()
+PANEL_USER = os.getenv("Sandra123", "").strip()
+PANEL_PASS = os.getenv("Sandra123", "").strip()
+PANEL_POLL_INTERVAL = int(os.getenv("PANEL_POLL_INTERVAL", "5"))
 
 _raw_admins = os.getenv("ADMIN_IDS", "6386789211,7730803991")
 ADMIN_IDS = {int(x) for x in _raw_admins.split(",") if x.strip().isdigit()}
@@ -70,6 +79,9 @@ ADMIN_MENU = ReplyKeyboardMarkup(
     resize_keyboard=True,
 )
 
+_COUNTRY_CACHE = {"ts": 0.0, "rows": []}
+_BANNER_CACHE: tuple[str, bytes] | None = None
+
 
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
@@ -88,9 +100,14 @@ def init_db():
         conn.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 user_id BIGINT PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
                 balance NUMERIC(12, 2) DEFAULT 0
             )
         """)
+        conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT")
+        conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS first_name TEXT")
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS countries (
                 code TEXT PRIMARY KEY,
@@ -104,9 +121,17 @@ def init_db():
                 platform TEXT DEFAULT 'whatsapp',
                 country_code TEXT DEFAULT 'sd_fire',
                 assigned_to BIGINT,
+                assigned_username TEXT,
+                group_msg_id BIGINT,
                 status TEXT DEFAULT 'available'
             )
         """)
+        conn.execute(
+            "ALTER TABLE numbers ADD COLUMN IF NOT EXISTS country_code TEXT DEFAULT 'sd_fire'"
+        )
+        conn.execute("ALTER TABLE numbers ADD COLUMN IF NOT EXISTS assigned_username TEXT")
+        conn.execute("ALTER TABLE numbers ADD COLUMN IF NOT EXISTS group_msg_id BIGINT")
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS otps (
                 id BIGSERIAL PRIMARY KEY,
@@ -116,9 +141,6 @@ def init_db():
                 created_at TIMESTAMPTZ DEFAULT NOW()
             )
         """)
-        conn.execute(
-            "ALTER TABLE numbers ADD COLUMN IF NOT EXISTS country_code TEXT DEFAULT 'sd_fire'"
-        )
         for label, code in DEFAULT_COUNTRIES:
             conn.execute(
                 """
@@ -130,12 +152,42 @@ def init_db():
             )
 
 
+def upsert_user(user):
+    if not user:
+        return
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO users (user_id, username, first_name)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (user_id) DO UPDATE
+            SET username = COALESCE(EXCLUDED.username, users.username),
+                first_name = COALESCE(EXCLUDED.first_name, users.first_name)
+            """,
+            (user.id, user.username, user.first_name),
+        )
+
+
 def get_countries() -> list[tuple[str, str]]:
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT label, code FROM countries ORDER BY created_at ASC, code ASC"
         ).fetchall()
     return [(r[0], r[1]) for r in rows]
+
+
+def get_countries_cached(ttl: float = 30.0) -> list[tuple[str, str]]:
+    now = time.monotonic()
+    if now - _COUNTRY_CACHE["ts"] < ttl and _COUNTRY_CACHE["rows"]:
+        return _COUNTRY_CACHE["rows"]
+    rows = get_countries()
+    _COUNTRY_CACHE["rows"] = rows
+    _COUNTRY_CACHE["ts"] = now
+    return rows
+
+
+def invalidate_country_cache():
+    _COUNTRY_CACHE["ts"] = 0.0
 
 
 def normalize_country_code(raw: str) -> str:
@@ -150,7 +202,7 @@ def extract_code(text: str) -> str:
 
 def country_label(code: str) -> str:
     code_l = (code or "").lower()
-    for label, c in get_countries():
+    for label, c in get_countries_cached():
         if c == code_l:
             return label
     return code_l.upper() or "UNKNOWN"
@@ -166,7 +218,7 @@ def platform_kb() -> InlineKeyboardMarkup:
 
 
 def country_kb(platform: str) -> InlineKeyboardMarkup:
-    countries = get_countries()
+    countries = get_countries_cached()
     rows = []
     for i in range(0, len(countries), 2):
         row = [
@@ -179,7 +231,7 @@ def country_kb(platform: str) -> InlineKeyboardMarkup:
 
 
 def admin_upload_country_kb() -> InlineKeyboardMarkup:
-    countries = get_countries()
+    countries = get_countries_cached()
     rows = []
     for i in range(0, len(countries), 2):
         row = [
@@ -191,7 +243,7 @@ def admin_upload_country_kb() -> InlineKeyboardMarkup:
 
 
 def admin_delete_kb() -> InlineKeyboardMarkup:
-    countries = get_countries()
+    countries = get_countries_cached()
     rows = [
         [
             InlineKeyboardButton("🧹 Available Only", callback_data="adm_del_ask_available"),
@@ -207,16 +259,20 @@ def admin_delete_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def assign_batch(user_id: int, platform: str, country_code: str, limit: int = 3):
+def assign_batch(user_id: int, username: str | None, platform: str, country_code: str, limit: int = 3):
     with get_conn() as conn:
         conn.execute(
-            "UPDATE numbers SET status = 'available', assigned_to = NULL WHERE assigned_to = %s",
+            """
+            UPDATE numbers
+            SET status = 'available', assigned_to = NULL, assigned_username = NULL, group_msg_id = NULL
+            WHERE assigned_to = %s
+            """,
             (user_id,),
         )
         rows = conn.execute(
             """
             UPDATE numbers
-            SET status = 'assigned', assigned_to = %s
+            SET status = 'assigned', assigned_to = %s, assigned_username = %s
             WHERE phone IN (
                 SELECT phone FROM numbers
                 WHERE status = 'available' AND platform = %s AND country_code = %s
@@ -224,7 +280,7 @@ def assign_batch(user_id: int, platform: str, country_code: str, limit: int = 3)
             )
             RETURNING phone
             """,
-            (user_id, platform, country_code, limit),
+            (user_id, username, platform, country_code, limit),
         ).fetchall()
     return [r[0] for r in rows]
 
@@ -251,9 +307,82 @@ def render_assigned_message(country_code: str, phones: list[str]) -> tuple[str, 
     return text, InlineKeyboardMarkup(rows)
 
 
+async def log_assignment_to_group(bot, user, platform: str, country_code: str, phones: list[str]):
+    if not OTP_GROUP_CHAT_ID or not phones:
+        return
+    mention = f"@{user.username}" if user.username else f'<a href="tg://user?id={user.id}">{user.first_name or "User"}</a>'
+    lines = "\n".join(f"• <code>{p}</code>" for p in phones)
+    msg = await bot.send_message(
+        chat_id=OTP_GROUP_CHAT_ID,
+        text=(
+            f"📌 <b>Numbers Assigned</b>\n"
+            f"👤 User: {mention} (<code>{user.id}</code>)\n"
+            f"📲 Platform: <b>{platform.upper()}</b>\n"
+            f"🌍 Country: <b>{country_label(country_code)}</b>\n"
+            f"{lines}"
+        ),
+        parse_mode="HTML",
+    )
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE numbers SET group_msg_id = %s WHERE phone = ANY(%s)",
+            (msg.message_id, phones),
+        )
+
+
+async def deliver_otp_to_group(bot, phone: str, code: str):
+    with get_conn() as conn:
+        owner = conn.execute(
+            """
+            SELECT n.assigned_to, n.assigned_username, n.group_msg_id, u.username, u.first_name
+            FROM numbers n
+            LEFT JOIN users u ON u.user_id = n.assigned_to
+            WHERE n.phone = %s
+            """,
+            (phone,),
+        ).fetchone()
+
+    owner_id = owner[0] if owner else None
+    uname = (owner[1] or owner[3]) if owner else None
+    group_msg_id = owner[2] if owner else None
+    fname = owner[4] if owner else "User"
+
+    if owner_id:
+        mention = f"@{uname}" if uname else f'<a href="tg://user?id={owner_id}">{fname}</a>'
+    else:
+        mention = "Unassigned"
+
+    text = (
+        f"🔐 <b>OTP Received</b>\n"
+        f"📞 Number: <code>{phone}</code>\n"
+        f"🔑 Code: <b>{code}</b>\n"
+        f"👤 Assigned: {mention}"
+    )
+
+    if OTP_GROUP_CHAT_ID:
+        kwargs = {
+            "chat_id": OTP_GROUP_CHAT_ID,
+            "text": text,
+            "parse_mode": "HTML",
+        }
+        if group_msg_id:
+            kwargs["reply_to_message_id"] = group_msg_id
+        try:
+            await bot.send_message(**kwargs)
+        except Exception:
+            kwargs.pop("reply_to_message_id", None)
+            await bot.send_message(**kwargs)
+
+
 async def fetch_banner_input() -> InputFile | None:
+    global _BANNER_CACHE
     if not BANNER_URL:
         return None
+    if _BANNER_CACHE is not None:
+        ext, data = _BANNER_CACHE
+        bio = io.BytesIO(data)
+        bio.seek(0)
+        return InputFile(bio, filename=f"banner.{ext}")
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(
@@ -271,6 +400,7 @@ async def fetch_banner_input() -> InputFile | None:
                     ext = "webp"
                 else:
                     ext = "jpg"
+                _BANNER_CACHE = (ext, data)
                 bio = io.BytesIO(data)
                 bio.seek(0)
                 return InputFile(bio, filename=f"banner.{ext}")
@@ -280,11 +410,7 @@ async def fetch_banner_input() -> InputFile | None:
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    with get_conn() as conn:
-        conn.execute(
-            "INSERT INTO users (user_id) VALUES (%s) ON CONFLICT (user_id) DO NOTHING",
-            (user.id,),
-        )
+    upsert_user(user)
 
     kb = menu_for_user(user.id)
     caption = f"<b>{BRAND_NAME}</b>\nWelcome, <b>{user.first_name or 'User'}</b>!"
@@ -337,7 +463,7 @@ async def add_country(update: Update, context: ContextTypes.DEFAULT_TYPE):
             """,
             (code, label),
         )
-
+    invalidate_country_cache()
     await update.message.reply_text(
         f"✅ Saved country: <b>{label}</b> (<code>{code}</code>)",
         parse_mode="HTML",
@@ -357,6 +483,7 @@ async def del_country(update: Update, context: ContextTypes.DEFAULT_TYPE):
     code = normalize_country_code(args[0])
     with get_conn() as conn:
         cur = conn.execute("DELETE FROM countries WHERE code = %s", (code,))
+    invalidate_country_cache()
 
     if cur.rowcount:
         await update.message.reply_text(f"🗑 Deleted country <code>{code}</code>.", parse_mode="HTML")
@@ -365,7 +492,7 @@ async def del_country(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def list_countries(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    countries = get_countries()
+    countries = get_countries_cached()
     if not countries:
         await update.message.reply_text("📭 No countries configured.")
         return
@@ -397,7 +524,9 @@ async def clear_numbers(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
-    user_id = q.from_user.id
+    user = q.from_user
+    upsert_user(user)
+    user_id = user.id
     data = q.data or ""
 
     if data.startswith("adm_"):
@@ -480,7 +609,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _, platform, country_code = data.split("_", 2)
         context.user_data["platform"] = platform
         context.user_data["country_code"] = country_code
-        phones = assign_batch(user_id, platform, country_code, limit=3)
+        phones = assign_batch(user_id, user.username, platform, country_code, limit=3)
         if not phones:
             await q.edit_message_text(
                 f"⚠️ No available numbers for <b>{country_label(country_code)}</b> right now.",
@@ -490,12 +619,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         text, kb = render_assigned_message(country_code, phones)
         await q.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+        await log_assignment_to_group(context.bot, user, platform, country_code, phones)
         return
 
     if data.startswith("change_num_"):
         country_code = data.replace("change_num_", "", 1)
         platform = context.user_data.get("platform", "whatsapp")
-        phones = assign_batch(user_id, platform, country_code, limit=3)
+        phones = assign_batch(user_id, user.username, platform, country_code, limit=3)
         if not phones:
             await q.edit_message_text(
                 f"⚠️ No more available numbers for <b>{country_label(country_code)}</b>.",
@@ -505,11 +635,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         text, kb = render_assigned_message(country_code, phones)
         await q.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+        await log_assignment_to_group(context.bot, user, platform, country_code, phones)
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    if not is_admin(user_id):
+    user = update.effective_user
+    upsert_user(user)
+    if not is_admin(user.id):
         await update.message.reply_text("⛔ Only admins can upload numbers.")
         return
 
@@ -554,9 +686,11 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if added > 0:
             user_ids = [r[0] for r in conn.execute("SELECT user_id FROM users").fetchall()]
 
+    invalidate_country_cache()
     await update.message.reply_text(
         f"✅ Uploaded <b>{added}</b> new numbers ({platform.upper()} / {country_label(default_country)}).",
         parse_mode="HTML",
+        reply_markup=menu_for_user(user.id),
     )
 
     if added > 0 and user_ids:
@@ -592,36 +726,34 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
+    user = update.effective_user
+    upsert_user(user)
+    user_id = user.id
     text = (update.message.text or "").strip()
     platform = context.user_data.get("platform", "whatsapp")
+    kb = menu_for_user(user_id)
+
+    if text in ("📤 Upload Number", "Upload Number"):
+        if not is_admin(user_id):
+            await update.message.reply_text("⛔ Admin only.", reply_markup=kb)
+            return
+        await update.message.reply_text(
+            "📤 Select target country for upload:",
+            reply_markup=admin_upload_country_kb(),
+        )
+        return
+
+    if text in ("🗑 Delete Number", "Delete Number"):
+        if not is_admin(user_id):
+            await update.message.reply_text("⛔ Admin only.", reply_markup=kb)
+            return
+        await update.message.reply_text(
+            "🗑 Select what to delete:",
+            reply_markup=admin_delete_kb(),
+        )
+        return
 
     with get_conn() as conn:
-        conn.execute(
-            "INSERT INTO users (user_id) VALUES (%s) ON CONFLICT (user_id) DO NOTHING",
-            (user_id,),
-        )
-
-        if text in ("📤 Upload Number", "Upload Number"):
-            if not is_admin(user_id):
-                await update.message.reply_text("⛔ Admin only.")
-                return
-            await update.message.reply_text(
-                "📤 Select target country for upload:",
-                reply_markup=admin_upload_country_kb(),
-            )
-            return
-
-        if text in ("🗑 Delete Number", "Delete Number"):
-            if not is_admin(user_id):
-                await update.message.reply_text("⛔ Admin only.")
-                return
-            await update.message.reply_text(
-                "🗑 Select what to delete:",
-                reply_markup=admin_delete_kb(),
-            )
-            return
-
         if text in ("GET NUMBER", "🟢 GET NUMBER"):
             await update.message.reply_text(
                 f"🌍 Select country for <b>{platform.upper()}</b>:",
@@ -641,12 +773,13 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 (user_id,),
             ).fetchall()
             if not rows:
-                await update.message.reply_text("📭 No OTP received yet.")
+                await update.message.reply_text("📭 No OTP received yet.", reply_markup=kb)
             else:
                 lines = [f"• <code>{p}</code> → 🔑 <b>{c}</b>" for p, c in rows]
                 await update.message.reply_text(
                     "🔑 <b>Recent OTPs</b>\n" + "\n".join(lines),
                     parse_mode="HTML",
+                    reply_markup=kb,
                 )
 
         elif text in ("LIVE TRAFFIC", "🔴 LIVE TRAFFIC"):
@@ -654,26 +787,90 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "SELECT phone, code FROM otps ORDER BY id DESC LIMIT 5"
             ).fetchall()
             if not rows:
-                await update.message.reply_text("📡 Live traffic is empty.")
+                await update.message.reply_text("📡 Live traffic is empty.", reply_markup=kb)
             else:
                 lines = [f"• <code>{p[:5]}***</code> → 🔑 <b>{c}</b>" for p, c in rows]
                 await update.message.reply_text(
                     "📡 <b>Live Traffic</b>\n" + "\n".join(lines),
                     parse_mode="HTML",
+                    reply_markup=kb,
                 )
 
         elif text in ("BALANCE", "🟢 BALANCE"):
             row = conn.execute("SELECT balance FROM users WHERE user_id = %s", (user_id,)).fetchone()
             bal = row[0] if row else 0
-            await update.message.reply_text(f"💰 Balance: <b>{bal}</b>", parse_mode="HTML")
+            await update.message.reply_text(f"💰 Balance: <b>{bal}</b>", parse_mode="HTML", reply_markup=kb)
 
         elif text in ("CONTACT", "🔵 CONTACT"):
             await update.message.reply_text(
-                f"📞 Support ({BRAND_NAME}): {CONTACT_HANDLE}\n👥 OTP Group: {OTP_GROUP_URL}"
+                f"📞 Support ({BRAND_NAME}): {CONTACT_HANDLE}\n👥 OTP Group: {OTP_GROUP_URL}",
+                reply_markup=kb,
             )
 
         elif text in ("WHATSAPP CHECKER", "🟢 WHATSAPP CHECKER"):
-            await update.message.reply_text("📲 Send a phone number to check.")
+            await update.message.reply_text("📲 Send a phone number to check.", reply_markup=kb)
+
+
+def make_sms_key(phone: str, msg: str, ts: str) -> str:
+    raw = f"{phone}|{msg}|{ts}".encode("utf-8", errors="ignore")
+    return hashlib.sha256(raw).hexdigest()
+
+
+async def panel_otp_poller(tg_bot, poll_interval: int = 5):
+    if not PANEL_SMS_URL or not PANEL_USER or not PANEL_PASS:
+        return
+
+    seen_keys: set[str] = set()
+    timeout = aiohttp.ClientTimeout(total=20)
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async def login() -> bool:
+            payload = {"username": PANEL_USER, "password": PANEL_PASS}
+            async with session.post(PANEL_LOGIN_URL, data=payload) as resp:
+                return resp.status in (200, 302)
+
+        logged_in = await login()
+
+        while True:
+            try:
+                if not logged_in:
+                    logged_in = await login()
+
+                async with session.get(PANEL_SMS_URL) as resp:
+                    if resp.status in (401, 403):
+                        logged_in = await login()
+                        await asyncio.sleep(poll_interval)
+                        continue
+
+                    data = await resp.json(content_type=None)
+                    items = data if isinstance(data, list) else data.get("data", [])
+
+                    for item in items:
+                        phone = re.sub(r"[^\d+]", "", str(item.get("phone") or item.get("number") or ""))
+                        msg = str(item.get("message") or item.get("sms") or item.get("text") or "")
+                        ts = str(item.get("time") or item.get("created_at") or "")
+                        if not phone or not msg:
+                            continue
+
+                        key = make_sms_key(phone, msg, ts)
+                        if key in seen_keys:
+                            continue
+                        seen_keys.add(key)
+
+                        code = extract_code(msg)
+                        with get_conn() as conn:
+                            conn.execute(
+                                "INSERT INTO otps (phone, code, raw_msg) VALUES (%s, %s, %s)",
+                                (phone, code, msg),
+                            )
+                        await deliver_otp_to_group(tg_bot, phone, code)
+
+                if len(seen_keys) > 10000:
+                    seen_keys.clear()
+            except Exception:
+                logged_in = False
+
+            await asyncio.sleep(poll_interval)
 
 
 async def run_server():
@@ -704,16 +901,8 @@ async def run_server():
                 "INSERT INTO otps (phone, code, raw_msg) VALUES (%s, %s, %s)",
                 (phone, code, raw_msg),
             )
-            owner = conn.execute(
-                "SELECT assigned_to FROM numbers WHERE phone = %s", (phone,)
-            ).fetchone()
 
-        if owner and owner[0]:
-            await tg_app.bot.send_message(
-                chat_id=owner[0],
-                text=f"<code>{phone}</code>\n🔑 OTP: <b>{code}</b>",
-                parse_mode="HTML",
-            )
+        await deliver_otp_to_group(tg_app.bot, phone, code)
         return web.json_response({"ok": True, "code": code})
 
     async def health(request: web.Request):
@@ -733,10 +922,13 @@ async def run_server():
     await tg_app.start()
     await tg_app.updater.start_polling(drop_pending_updates=True)
 
+    poller_task = asyncio.create_task(panel_otp_poller(tg_app.bot, PANEL_POLL_INTERVAL))
+
     try:
         while True:
             await asyncio.sleep(3600)
     finally:
+        poller_task.cancel()
         await tg_app.updater.stop()
         await tg_app.stop()
         await tg_app.shutdown()
