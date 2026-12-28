@@ -43,18 +43,18 @@ _raw_admins = os.getenv("ADMIN_IDS", "6386789211")
 ADMIN_IDS = {int(x) for x in _raw_admins.split(",") if x.strip().isdigit()}
 
 COUNTRIES = [
-    ("AFGHANISTAN FIRE", "af_fire"),
-    ("SUDAN FIRE", "sd_fire"),
-    ("SUDAN REG", "sd_reg"),
-    ("SUDAN TOP", "sd_top"),
+    ("🇦🇫 AFGHANISTAN FIRE", "af_fire"),
+    ("🇸🇩 SUDAN FIRE", "sd_fire"),
+    ("🇸🇩 SUDAN REG", "sd_reg"),
+    ("🇸🇩 SUDAN TOP", "sd_top"),
 ]
 
 MAIN_MENU = ReplyKeyboardMarkup(
     [
-        ["GET NUMBER"],
-        ["FIND OTP", "LIVE TRAFFIC"],
-        ["BALANCE", "CONTACT"],
-        ["WHATSAPP CHECKER"],
+        ["📲 GET NUMBER"],
+        ["🔑 FIND OTP", "📡 LIVE TRAFFIC"],
+        ["💰 BALANCE", "📞 SUPPORT"],
+        ["✅ WA CHECKER"],
     ],
     resize_keyboard=True,
 )
@@ -110,8 +110,8 @@ def country_label(code: str) -> str:
 def platform_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("WHATSAPP [UNLIMITED]", callback_data="platform_whatsapp")],
-            [InlineKeyboardButton("FACEBOOK BOT", callback_data="platform_facebook")],
+            [InlineKeyboardButton("🟢 WHATSAPP [UNLIMITED]", callback_data="platform_whatsapp")],
+            [InlineKeyboardButton("🔵 FACEBOOK BOT", callback_data="platform_facebook")],
         ]
     )
 
@@ -124,7 +124,7 @@ def country_kb(platform: str) -> InlineKeyboardMarkup:
             for label, code in COUNTRIES[i : i + 2]
         ]
         rows.append(row)
-    rows.append([InlineKeyboardButton("Back To Services", callback_data="back_services")])
+    rows.append([InlineKeyboardButton("⬅️ Back To Services", callback_data="back_services")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -152,19 +152,24 @@ def assign_batch(user_id: int, platform: str, country_code: str, limit: int = 3)
 
 def render_assigned_message(country_code: str, phones: list[str]) -> tuple[str, InlineKeyboardMarkup]:
     label = country_label(country_code)
-    lines = [f"<b>{label} Number Assigned:</b>", "⏳ <i>Waiting for OTP...</i>", ""]
-    for p in phones:
-        lines.append(f"• <code>{p}</code>")
+    lines = [
+        f"┏━━ <b>{BRAND_NAME} • {label}</b> ━━┓",
+        "⏳ <i>Status: Waiting for OTP...</i>",
+        "┗━━━━━━━━━━━━━━━━━━┛",
+        "",
+    ]
+    for idx, p in enumerate(phones, start=1):
+        lines.append(f"{idx}. <code>{p}</code>")
 
     copy_text = "\n".join(phones)
     kb = InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("Copy All", switch_inline_query_current_chat=copy_text)],
+            [InlineKeyboardButton("📋 Copy All", switch_inline_query_current_chat=copy_text)],
             [
-                InlineKeyboardButton("Change Number", callback_data=f"change_num_{country_code}"),
-                InlineKeyboardButton("Change Country", callback_data="change_country"),
+                InlineKeyboardButton("🔁 New Batch", callback_data=f"change_num_{country_code}"),
+                InlineKeyboardButton("🌍 Country", callback_data="change_country"),
             ],
-            [InlineKeyboardButton("Otp Group", url=OTP_GROUP_URL)],
+            [InlineKeyboardButton("👥 OTP Group", url=OTP_GROUP_URL)],
         ]
     )
     return "\n".join(lines), kb
@@ -178,13 +183,23 @@ async def fetch_banner_input() -> InputFile | None:
             async with session.get(
                 BANNER_URL, timeout=aiohttp.ClientTimeout(total=15)
             ) as resp:
-                if resp.status == 200:
-                    data = await resp.read()
-                    if data:
-                        return InputFile(io.BytesIO(data), filename="banner.jpg")
+                if resp.status != 200:
+                    return None
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                data = await resp.read()
+                if not data or len(data) < 100:
+                    return None
+                if "png" in ctype or BANNER_URL.lower().endswith(".png"):
+                    ext = "png"
+                elif "webp" in ctype or BANNER_URL.lower().endswith(".webp"):
+                    ext = "webp"
+                else:
+                    ext = "jpg"
+                bio = io.BytesIO(data)
+                bio.seek(0)
+                return InputFile(bio, filename=f"banner.{ext}")
     except Exception:
         return None
-    return None
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -195,20 +210,31 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             (user.id,),
         )
 
-    caption = f"<b>{BRAND_NAME}</b>\nWelcome, {user.first_name or 'User'}!"
+    caption = (
+        f"┏━━ <b>{BRAND_NAME} • ONLINE</b> ━━┓\n"
+        f"👋 Welcome, <b>{user.first_name or 'User'}</b>!\n"
+        f"⚡ Instant SMS / OTP Engine\n"
+        f"┗━━━━━━━━━━━━━━━━━━┛"
+    )
     banner = await fetch_banner_input()
 
+    sent_photo = False
     if banner is not None:
-        await update.message.reply_photo(
-            photo=banner,
-            caption=caption,
-            parse_mode="HTML",
-            reply_markup=MAIN_MENU,
-        )
-    else:
+        try:
+            await update.message.reply_photo(
+                photo=banner,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=MAIN_MENU,
+            )
+            sent_photo = True
+        except Exception:
+            sent_photo = False
+
+    if not sent_photo:
         await update.message.reply_text(caption, parse_mode="HTML", reply_markup=MAIN_MENU)
 
-    await update.message.reply_text("Select Platform:", reply_markup=platform_kb())
+    await update.message.reply_text("🎛 <b>Select Platform:</b>", parse_mode="HTML", reply_markup=platform_kb())
 
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -218,14 +244,15 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = q.data or ""
 
     if data in ("back_services", "change_country"):
-        await q.edit_message_text("Select Platform:", reply_markup=platform_kb())
+        await q.edit_message_text("🎛 <b>Select Platform:</b>", parse_mode="HTML", reply_markup=platform_kb())
         return
 
     if data.startswith("platform_"):
         platform = "whatsapp" if data == "platform_whatsapp" else "facebook"
         context.user_data["platform"] = platform
         await q.edit_message_text(
-            f"Select country for {platform.upper()}:",
+            f"🌍 Select country for <b>{platform.upper()}</b>:",
+            parse_mode="HTML",
             reply_markup=country_kb(platform),
         )
         return
@@ -237,7 +264,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         phones = assign_batch(user_id, platform, country_code, limit=3)
         if not phones:
             await q.edit_message_text(
-                f"No available numbers for {country_label(country_code)} right now.",
+                f"⚠️ No available numbers for <b>{country_label(country_code)}</b> right now.",
+                parse_mode="HTML",
                 reply_markup=country_kb(platform),
             )
             return
@@ -251,7 +279,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         phones = assign_batch(user_id, platform, country_code, limit=3)
         if not phones:
             await q.edit_message_text(
-                f"No more available numbers for {country_label(country_code)}.",
+                f"⚠️ No more available numbers for <b>{country_label(country_code)}</b>.",
+                parse_mode="HTML",
                 reply_markup=country_kb(platform),
             )
             return
@@ -262,7 +291,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if user_id not in ADMIN_IDS:
-        await update.message.reply_text("Only admins can upload numbers.")
+        await update.message.reply_text("⛔ Only admins can upload numbers.")
         return
 
     doc = update.message.document
@@ -293,7 +322,8 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             added += cur.rowcount
 
     await update.message.reply_text(
-        f"✅ Uploaded {added} new numbers ({platform.upper()} / {country_label(default_country)})."
+        f"✅ Uploaded <b>{added}</b> new numbers ({platform.upper()} / {country_label(default_country)}).",
+        parse_mode="HTML",
     )
 
 
@@ -308,13 +338,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             (user_id,),
         )
 
-        if text == "GET NUMBER":
+        if text in ("GET NUMBER", "📲 GET NUMBER"):
             await update.message.reply_text(
-                f"Select country for {platform.upper()}:",
+                f"🌍 Select country for <b>{platform.upper()}</b>:",
+                parse_mode="HTML",
                 reply_markup=country_kb(platform),
             )
 
-        elif text == "FIND OTP":
+        elif text in ("FIND OTP", "🔑 FIND OTP"):
             rows = conn.execute(
                 """
                 SELECT o.phone, o.code
@@ -326,31 +357,42 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 (user_id,),
             ).fetchall()
             if not rows:
-                await update.message.reply_text("No OTP received yet.")
+                await update.message.reply_text("📭 No OTP received yet.")
             else:
-                lines = [f"<code>{p}</code> → 🔑 OTP: <b>{c}</b>" for p, c in rows]
-                await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+                lines = [f"• <code>{p}</code> → 🔑 <b>{c}</b>" for p, c in rows]
+                await update.message.reply_text(
+                    "🔑 <b>Recent OTPs</b>\n" + "\n".join(lines),
+                    parse_mode="HTML",
+                )
 
-        elif text == "LIVE TRAFFIC":
+        elif text in ("LIVE TRAFFIC", "📡 LIVE TRAFFIC"):
             rows = conn.execute(
                 "SELECT phone, code FROM otps ORDER BY id DESC LIMIT 5"
             ).fetchall()
             if not rows:
-                await update.message.reply_text("Live traffic is empty.")
+                await update.message.reply_text("📡 Live traffic is empty.")
             else:
-                lines = [f"• {p[:5]}*** → 🔑 OTP: <b>{c}</b>" for p, c in rows]
-                await update.message.reply_text("📡 Live Traffic:\n" + "\n".join(lines), parse_mode="HTML")
+                lines = [f"• <code>{p[:5]}***</code> → 🔑 <b>{c}</b>" for p, c in rows]
+                await update.message.reply_text(
+                    "📡 <b>Live Traffic</b>\n" + "\n".join(lines),
+                    parse_mode="HTML",
+                )
 
-        elif text == "BALANCE":
+        elif text in ("BALANCE", "💰 BALANCE"):
             row = conn.execute("SELECT balance FROM users WHERE user_id = %s", (user_id,)).fetchone()
             bal = row[0] if row else 0
-            await update.message.reply_text(f"💰 Balance: {bal}")
+            await update.message.reply_text(
+                f"┏━━ <b>WALLET</b> ━━┓\n💰 Balance: <b>{bal}</b>\n┗━━━━━━━━━━━━┛",
+                parse_mode="HTML",
+            )
 
-        elif text == "CONTACT":
-            await update.message.reply_text(f"Support ({BRAND_NAME}): {CONTACT_HANDLE}")
+        elif text in ("CONTACT", "SUPPORT", "📞 SUPPORT"):
+            await update.message.reply_text(
+                f"📞 Support ({BRAND_NAME}): {CONTACT_HANDLE}\n👥 OTP Group: {OTP_GROUP_URL}"
+            )
 
-        elif text == "WHATSAPP CHECKER":
-            await update.message.reply_text("Send a phone number to check.")
+        elif text in ("WHATSAPP CHECKER", "✅ WA CHECKER"):
+            await update.message.reply_text("📲 Send a phone number to check.")
 
 
 async def run_server():
@@ -384,7 +426,12 @@ async def run_server():
         if owner and owner[0]:
             await tg_app.bot.send_message(
                 chat_id=owner[0],
-                text=f"<code>{phone}</code>\n🔑 OTP: <b>{code}</b>",
+                text=(
+                    f"┏━━ <b>NEW OTP RECEIVED</b> ━━┓\n"
+                    f"📱 Number: <code>{phone}</code>\n"
+                    f"🔑 Code: <b>{code}</b>\n"
+                    f"┗━━━━━━━━━━━━━━━━━━━━┛"
+                ),
                 parse_mode="HTML",
             )
         return web.json_response({"ok": True, "code": code})
