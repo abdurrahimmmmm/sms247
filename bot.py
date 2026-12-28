@@ -39,7 +39,7 @@ BANNER_URL = (
 ).strip()
 PORT = int(os.getenv("PORT", "10000"))
 
-_raw_admins = os.getenv("ADMIN_IDS", "6386789211")
+_raw_admins = os.getenv("ADMIN_IDS", "6386789211,7730803991")
 ADMIN_IDS = {int(x) for x in _raw_admins.split(",") if x.strip().isdigit()}
 
 DEFAULT_COUNTRIES = [
