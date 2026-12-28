@@ -229,6 +229,28 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🎛 <b>Select Platform:</b>", parse_mode="HTML", reply_markup=platform_kb())
 
 
+async def clear_numbers(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id not in ADMIN_IDS:
+        await update.message.reply_text("⛔ Only admins can clear numbers.")
+        return
+
+    args = context.args or []
+    with get_conn() as conn:
+        if not args:
+            cur = conn.execute("DELETE FROM numbers")
+            msg = f"🗑 Deleted <b>{cur.rowcount}</b> numbers (all)."
+        elif args[0].lower() == "available":
+            cur = conn.execute("DELETE FROM numbers WHERE status = 'available'")
+            msg = f"🗑 Deleted <b>{cur.rowcount}</b> available numbers."
+        else:
+            code = args[0].lower()
+            cur = conn.execute("DELETE FROM numbers WHERE country_code = %s", (code,))
+            msg = f"🗑 Deleted <b>{cur.rowcount}</b> numbers for <code>{code}</code>."
+
+    await update.message.reply_text(msg, parse_mode="HTML")
+
+
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
@@ -301,6 +323,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             entries.append((phone, ccode))
 
     added = 0
+    user_ids = []
     with get_conn() as conn:
         for phone, ccode in entries:
             cur = conn.execute(
@@ -313,10 +336,44 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             added += cur.rowcount
 
+        if added > 0:
+            user_ids = [r[0] for r in conn.execute("SELECT user_id FROM users").fetchall()]
+
     await update.message.reply_text(
         f"✅ Uploaded <b>{added}</b> new numbers ({platform.upper()} / {country_label(default_country)}).",
         parse_mode="HTML",
     )
+
+    if added > 0 and user_ids:
+        alert_text = (
+            f"┏━━ <b>{BRAND_NAME} • NEW STOCK</b> ━━┓\n"
+            f"📲 Platform: <b>{platform.upper()}</b>\n"
+            f"🌍 Country: <b>{country_label(default_country)}</b>\n"
+            f"📦 Added: <b>{added}</b> new numbers\n"
+            f"┗━━━━━━━━━━━━━━━━━━━━┛\n"
+            f"Tap <b>🟢 GET NUMBER</b> to claim now!"
+        )
+        alert_kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("👥 Otp Group", url=OTP_GROUP_URL)]]
+        )
+        sent = 0
+        for uid in user_ids:
+            try:
+                await context.bot.send_message(
+                    chat_id=uid,
+                    text=alert_text,
+                    parse_mode="HTML",
+                    reply_markup=alert_kb,
+                )
+                sent += 1
+                await asyncio.sleep(0.05)
+            except Exception:
+                continue
+
+        await update.message.reply_text(
+            f"📣 Notified <b>{sent}</b> users.",
+            parse_mode="HTML",
+        )
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -391,6 +448,7 @@ async def run_server():
     init_db()
     tg_app = ApplicationBuilder().token(BOT_TOKEN).build()
     tg_app.add_handler(CommandHandler("start", start))
+    tg_app.add_handler(CommandHandler("clearnums", clear_numbers))
     tg_app.add_handler(CallbackQueryHandler(handle_callback))
     tg_app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     tg_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
