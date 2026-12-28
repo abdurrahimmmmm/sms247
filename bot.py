@@ -51,10 +51,10 @@ COUNTRIES = [
 
 MAIN_MENU = ReplyKeyboardMarkup(
     [
-        ["📲 GET NUMBER"],
-        ["🔑 FIND OTP", "📡 LIVE TRAFFIC"],
-        ["💰 BALANCE", "📞 SUPPORT"],
-        ["✅ WA CHECKER"],
+        ["🟢 GET NUMBER"],
+        ["🔵 FIND OTP", "🔴 LIVE TRAFFIC"],
+        ["🟢 BALANCE", "🔵 CONTACT"],
+        ["🟢 WHATSAPP CHECKER"],
     ],
     resize_keyboard=True,
 )
@@ -152,27 +152,24 @@ def assign_batch(user_id: int, platform: str, country_code: str, limit: int = 3)
 
 def render_assigned_message(country_code: str, phones: list[str]) -> tuple[str, InlineKeyboardMarkup]:
     label = country_label(country_code)
-    lines = [
-        f"┏━━ <b>{BRAND_NAME} • {label}</b> ━━┓",
-        "⏳ <i>Status: Waiting for OTP...</i>",
-        "┗━━━━━━━━━━━━━━━━━━┛",
-        "",
-    ]
-    for idx, p in enumerate(phones, start=1):
-        lines.append(f"{idx}. <code>{p}</code>")
-
-    copy_text = "\n".join(phones)
-    kb = InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("📋 Copy All", switch_inline_query_current_chat=copy_text)],
-            [
-                InlineKeyboardButton("🔁 New Batch", callback_data=f"change_num_{country_code}"),
-                InlineKeyboardButton("🌍 Country", callback_data="change_country"),
-            ],
-            [InlineKeyboardButton("👥 OTP Group", url=OTP_GROUP_URL)],
-        ]
+    text = (
+        f"<b>{label} Number Assigned:</b>\n"
+        f"⏳ <i>Waiting for OTP...</i>"
     )
-    return "\n".join(lines), kb
+
+    rows = []
+    for p in phones:
+        rows.append([InlineKeyboardButton(f"🟢 {p}", switch_inline_query_current_chat=p)])
+
+    copy_all_text = "\n".join(phones)
+    rows.append([InlineKeyboardButton("📋 Copy All", switch_inline_query_current_chat=copy_all_text)])
+    rows.append([
+        InlineKeyboardButton("🔁 Change Number", callback_data=f"change_num_{country_code}"),
+        InlineKeyboardButton("🌍 Change Country", callback_data="change_country"),
+    ])
+    rows.append([InlineKeyboardButton("👥 Otp Group", url=OTP_GROUP_URL)])
+
+    return text, InlineKeyboardMarkup(rows)
 
 
 async def fetch_banner_input() -> InputFile | None:
@@ -210,12 +207,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             (user.id,),
         )
 
-    caption = (
-        f"┏━━ <b>{BRAND_NAME} • ONLINE</b> ━━┓\n"
-        f"👋 Welcome, <b>{user.first_name or 'User'}</b>!\n"
-        f"⚡ Instant SMS / OTP Engine\n"
-        f"┗━━━━━━━━━━━━━━━━━━┛"
-    )
+    caption = f"<b>{BRAND_NAME}</b>\nWelcome, <b>{user.first_name or 'User'}</b>!"
     banner = await fetch_banner_input()
 
     sent_photo = False
@@ -338,14 +330,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             (user_id,),
         )
 
-        if text in ("GET NUMBER", "📲 GET NUMBER"):
+        if text in ("GET NUMBER", "🟢 GET NUMBER"):
             await update.message.reply_text(
                 f"🌍 Select country for <b>{platform.upper()}</b>:",
                 parse_mode="HTML",
                 reply_markup=country_kb(platform),
             )
 
-        elif text in ("FIND OTP", "🔑 FIND OTP"):
+        elif text in ("FIND OTP", "🔵 FIND OTP"):
             rows = conn.execute(
                 """
                 SELECT o.phone, o.code
@@ -365,7 +357,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     parse_mode="HTML",
                 )
 
-        elif text in ("LIVE TRAFFIC", "📡 LIVE TRAFFIC"):
+        elif text in ("LIVE TRAFFIC", "🔴 LIVE TRAFFIC"):
             rows = conn.execute(
                 "SELECT phone, code FROM otps ORDER BY id DESC LIMIT 5"
             ).fetchall()
@@ -378,20 +370,17 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     parse_mode="HTML",
                 )
 
-        elif text in ("BALANCE", "💰 BALANCE"):
+        elif text in ("BALANCE", "🟢 BALANCE"):
             row = conn.execute("SELECT balance FROM users WHERE user_id = %s", (user_id,)).fetchone()
             bal = row[0] if row else 0
-            await update.message.reply_text(
-                f"┏━━ <b>WALLET</b> ━━┓\n💰 Balance: <b>{bal}</b>\n┗━━━━━━━━━━━━┛",
-                parse_mode="HTML",
-            )
+            await update.message.reply_text(f"💰 Balance: <b>{bal}</b>", parse_mode="HTML")
 
-        elif text in ("CONTACT", "SUPPORT", "📞 SUPPORT"):
+        elif text in ("CONTACT", "🔵 CONTACT"):
             await update.message.reply_text(
                 f"📞 Support ({BRAND_NAME}): {CONTACT_HANDLE}\n👥 OTP Group: {OTP_GROUP_URL}"
             )
 
-        elif text in ("WHATSAPP CHECKER", "✅ WA CHECKER"):
+        elif text in ("WHATSAPP CHECKER", "🟢 WHATSAPP CHECKER"):
             await update.message.reply_text("📲 Send a phone number to check.")
 
 
@@ -426,12 +415,7 @@ async def run_server():
         if owner and owner[0]:
             await tg_app.bot.send_message(
                 chat_id=owner[0],
-                text=(
-                    f"┏━━ <b>NEW OTP RECEIVED</b> ━━┓\n"
-                    f"📱 Number: <code>{phone}</code>\n"
-                    f"🔑 Code: <b>{code}</b>\n"
-                    f"┗━━━━━━━━━━━━━━━━━━━━┛"
-                ),
+                text=f"<code>{phone}</code>\n🔑 OTP: <b>{code}</b>",
                 parse_mode="HTML",
             )
         return web.json_response({"ok": True, "code": code})
