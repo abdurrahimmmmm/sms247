@@ -18,7 +18,7 @@ from telegram.ext import (
 )
 import psycopg
 
-DEFAULT_BOT_TOKEN = "9000558651:AAEbRUKVJeWtIbx0oX_E5kc2BJsX0oSlYbM"
+DEFAULT_BOT_TOKEN = "9000558651:AAHf1pl9VNkhfLzERBGIjwVik9vK03Mvkng"
 DEFAULT_DATABASE_URL = (
     "postgresql://neondb_owner:npg_GBI7YjJWK8bq@ep-restless-violet-bjw1lp6n-pooler."
     "c-3.eu-west-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
