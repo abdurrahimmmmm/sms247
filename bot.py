@@ -28,9 +28,12 @@ BOT_TOKEN = (os.getenv("BOT_TOKEN") or DEFAULT_BOT_TOKEN).strip()
 DATABASE_URL = (os.getenv("DATABASE_URL") or DEFAULT_DATABASE_URL).strip()
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "Sms247_Sec_9821").strip()
 BRAND_NAME = os.getenv("BRAND_NAME", "SMS 247").strip()
-OTP_GROUP_URL = os.getenv("OTP_GROUP_URL", "https://t.me/your_otp_group").strip()
+OTP_GROUP_URL = os.getenv("OTP_GROUP_URL", "https://t.me/+0g90OGMJiZA0OGVl").strip()
 CONTACT_HANDLE = os.getenv("CONTACT_HANDLE", "@your_admin_username").strip()
-BANNER_URL = os.getenv("BANNER_URL", "").strip()
+BANNER_URL = (
+    os.getenv("BANNER_URL")
+    or "https://raw.githubusercontent.com/jdjik/sms247/main/banner.jpg"
+).strip()
 PORT = int(os.getenv("PORT", "10000"))
 
 _raw_admins = os.getenv("ADMIN_IDS", "6386789211")
