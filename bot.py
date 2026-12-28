@@ -27,10 +27,21 @@ DEFAULT_DATABASE_URL = (
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or DEFAULT_BOT_TOKEN).strip()
 DATABASE_URL = (os.getenv("DATABASE_URL") or DEFAULT_DATABASE_URL).strip()
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "Sms247_Sec_9821").strip()
+BRAND_NAME = os.getenv("BRAND_NAME", "SMS 247").strip()
+OTP_GROUP_URL = os.getenv("OTP_GROUP_URL", "https://t.me/your_otp_group").strip()
+CONTACT_HANDLE = os.getenv("CONTACT_HANDLE", "@your_admin_username").strip()
+BANNER_URL = os.getenv("BANNER_URL", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
 
 _raw_admins = os.getenv("ADMIN_IDS", "6386789211")
 ADMIN_IDS = {int(x) for x in _raw_admins.split(",") if x.strip().isdigit()}
+
+COUNTRIES = [
+    ("AFGHANISTAN FIRE", "af_fire"),
+    ("SUDAN FIRE", "sd_fire"),
+    ("SUDAN REG", "sd_reg"),
+    ("SUDAN TOP", "sd_top"),
+]
 
 MAIN_MENU = ReplyKeyboardMarkup(
     [
@@ -59,6 +70,7 @@ def init_db():
             CREATE TABLE IF NOT EXISTS numbers (
                 phone TEXT PRIMARY KEY,
                 platform TEXT DEFAULT 'whatsapp',
+                country_code TEXT DEFAULT 'sd_fire',
                 assigned_to BIGINT,
                 status TEXT DEFAULT 'available'
             )
@@ -72,11 +84,84 @@ def init_db():
                 created_at TIMESTAMPTZ DEFAULT NOW()
             )
         """)
+        conn.execute(
+            "ALTER TABLE numbers ADD COLUMN IF NOT EXISTS country_code TEXT DEFAULT 'sd_fire'"
+        )
 
 
 def extract_code(text: str) -> str:
     m = re.search(r"\b(\d{3}-\d{3}|\d{4,8})\b", text or "")
     return m.group(1) if m else "N/A"
+
+
+def country_label(code: str) -> str:
+    for label, c in COUNTRIES:
+        if c == code:
+            return label
+    return code.upper()
+
+
+def platform_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("WHATSAPP [UNLIMITED]", callback_data="platform_whatsapp")],
+            [InlineKeyboardButton("FACEBOOK BOT", callback_data="platform_facebook")],
+        ]
+    )
+
+
+def country_kb(platform: str) -> InlineKeyboardMarkup:
+    rows = []
+    for i in range(0, len(COUNTRIES), 2):
+        row = [
+            InlineKeyboardButton(label, callback_data=f"country_{platform}_{code}")
+            for label, code in COUNTRIES[i : i + 2]
+        ]
+        rows.append(row)
+    rows.append([InlineKeyboardButton("Back To Services", callback_data="back_services")])
+    return InlineKeyboardMarkup(rows)
+
+
+def assign_batch(user_id: int, platform: str, country_code: str, limit: int = 3):
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE numbers SET status = 'available', assigned_to = NULL WHERE assigned_to = %s",
+            (user_id,),
+        )
+        rows = conn.execute(
+            """
+            UPDATE numbers
+            SET status = 'assigned', assigned_to = %s
+            WHERE phone IN (
+                SELECT phone FROM numbers
+                WHERE status = 'available' AND platform = %s AND country_code = %s
+                LIMIT %s
+            )
+            RETURNING phone
+            """,
+            (user_id, platform, country_code, limit),
+        ).fetchall()
+    return [r[0] for r in rows]
+
+
+def render_assigned_message(country_code: str, phones: list[str]) -> tuple[str, InlineKeyboardMarkup]:
+    label = country_label(country_code)
+    lines = [f"<b>{label} Number Assigned:</b>", "⏳ <i>Waiting for OTP...</i>", ""]
+    for p in phones:
+        lines.append(f"• <code>{p}</code>")
+
+    copy_text = "\n".join(phones)
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Copy All", switch_inline_query_current_chat=copy_text)],
+            [
+                InlineKeyboardButton("Change Number", callback_data=f"change_num_{country_code}"),
+                InlineKeyboardButton("Change Country", callback_data="change_country"),
+            ],
+            [InlineKeyboardButton("Otp Group", url=OTP_GROUP_URL)],
+        ]
+    )
+    return "\n".join(lines), kb
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -87,55 +172,104 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             (user.id,),
         )
 
-    await update.message.reply_text(
-        f"Welcome, {user.first_name or 'User'}!",
-        reply_markup=MAIN_MENU,
-    )
+    caption = f"<b>{BRAND_NAME}</b>\nWelcome, {user.first_name or 'User'}!"
+    if BANNER_URL:
+        await update.message.reply_photo(
+            photo=BANNER_URL,
+            caption=caption,
+            parse_mode="HTML",
+            reply_markup=MAIN_MENU,
+        )
+    else:
+        await update.message.reply_text(caption, parse_mode="HTML", reply_markup=MAIN_MENU)
 
-    inline_kb = InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("WHATSAPP [UNLIMITED]", callback_data="platform_whatsapp")],
-            [InlineKeyboardButton("FACEBOOK BOT", callback_data="platform_facebook")],
-        ]
-    )
-    await update.message.reply_text("Select Platform:", reply_markup=inline_kb)
+    await update.message.reply_text("Select Platform:", reply_markup=platform_kb())
 
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
-    platform = "whatsapp" if q.data == "platform_whatsapp" else "facebook"
-    context.user_data["platform"] = platform
-    await q.edit_message_text(f"Selected platform: {platform.upper()}. Now tap GET NUMBER.")
+    user_id = q.from_user.id
+    data = q.data or ""
+
+    if data in ("back_services", "change_country"):
+        await q.edit_message_text("Select Platform:", reply_markup=platform_kb())
+        return
+
+    if data.startswith("platform_"):
+        platform = "whatsapp" if data == "platform_whatsapp" else "facebook"
+        context.user_data["platform"] = platform
+        await q.edit_message_text(
+            f"Select country for {platform.upper()}:",
+            reply_markup=country_kb(platform),
+        )
+        return
+
+    if data.startswith("country_"):
+        _, platform, country_code = data.split("_", 2)
+        context.user_data["platform"] = platform
+        context.user_data["country_code"] = country_code
+        phones = assign_batch(user_id, platform, country_code, limit=3)
+        if not phones:
+            await q.edit_message_text(
+                f"No available numbers for {country_label(country_code)} right now.",
+                reply_markup=country_kb(platform),
+            )
+            return
+        text, kb = render_assigned_message(country_code, phones)
+        await q.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if data.startswith("change_num_"):
+        country_code = data.replace("change_num_", "", 1)
+        platform = context.user_data.get("platform", "whatsapp")
+        phones = assign_batch(user_id, platform, country_code, limit=3)
+        if not phones:
+            await q.edit_message_text(
+                f"No more available numbers for {country_label(country_code)}.",
+                reply_markup=country_kb(platform),
+            )
+            return
+        text, kb = render_assigned_message(country_code, phones)
+        await q.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if user_id not in ADMIN_IDS:
-        await update.message.reply_text("শুধু অ্যাডমিন নাম্বার আপলোড করতে পারবে।")
+        await update.message.reply_text("Only admins can upload numbers.")
         return
 
     doc = update.message.document
     file = await doc.get_file()
     raw = (await file.download_as_bytearray()).decode("utf-8", errors="ignore")
     platform = context.user_data.get("platform", "whatsapp")
+    default_country = context.user_data.get("country_code", "sd_fire")
 
-    phones = []
+    entries = []
     for line in raw.splitlines():
-        cleaned = re.sub(r"[^\d+]", "", line.strip())
-        if len(cleaned) >= 6:
-            phones.append(cleaned)
+        parts = [p.strip() for p in line.split(",")]
+        phone = re.sub(r"[^\d+]", "", parts[0]) if parts else ""
+        ccode = parts[1].lower() if len(parts) > 1 and parts[1] else default_country
+        if len(phone) >= 6:
+            entries.append((phone, ccode))
 
     added = 0
     with get_conn() as conn:
-        for p in phones:
+        for phone, ccode in entries:
             cur = conn.execute(
-                "INSERT INTO numbers (phone, platform) VALUES (%s, %s) ON CONFLICT (phone) DO NOTHING",
-                (p, platform),
+                """
+                INSERT INTO numbers (phone, platform, country_code)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (phone) DO NOTHING
+                """,
+                (phone, platform, ccode),
             )
             added += cur.rowcount
 
-    await update.message.reply_text(f"✅ {added} টি নতুন নাম্বার ({platform}) আপলোড হয়েছে।")
+    await update.message.reply_text(
+        f"✅ Uploaded {added} new numbers ({platform.upper()} / {country_label(default_country)})."
+    )
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -150,31 +284,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
         if text == "GET NUMBER":
-            row = conn.execute(
-                """
-                UPDATE numbers
-                SET status = 'assigned', assigned_to = %s
-                WHERE phone = (
-                    SELECT phone FROM numbers
-                    WHERE status = 'available' AND platform = %s
-                    LIMIT 1
-                )
-                RETURNING phone
-                """,
-                (user_id, platform),
-            ).fetchone()
-            if not row:
-                await update.message.reply_text("এখন কোনো খালি নাম্বার নেই।")
-            else:
-                await update.message.reply_text(
-                    f"📱 Assigned ({platform}): <code>{row[0]}</code>",
-                    parse_mode="HTML",
-                )
+            await update.message.reply_text(
+                f"Select country for {platform.upper()}:",
+                reply_markup=country_kb(platform),
+            )
 
         elif text == "FIND OTP":
             rows = conn.execute(
                 """
-                SELECT o.phone, o.code, o.raw_msg
+                SELECT o.phone, o.code
                 FROM otps o
                 JOIN numbers n ON n.phone = o.phone
                 WHERE n.assigned_to = %s
@@ -183,9 +301,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 (user_id,),
             ).fetchall()
             if not rows:
-                await update.message.reply_text("এখনো কোনো OTP আসেনি।")
+                await update.message.reply_text("No OTP received yet.")
             else:
-                lines = [f"<code>{p}</code> → <b>{c}</b>" for p, c, _ in rows]
+                lines = [f"<code>{p}</code> → 🔑 OTP: <b>{c}</b>" for p, c in rows]
                 await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
         elif text == "LIVE TRAFFIC":
@@ -193,9 +311,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "SELECT phone, code FROM otps ORDER BY id DESC LIMIT 5"
             ).fetchall()
             if not rows:
-                await update.message.reply_text("লাইভ ট্রাফিক খালি।")
+                await update.message.reply_text("Live traffic is empty.")
             else:
-                lines = [f"• {p[:5]}*** → <b>{c}</b>" for p, c in rows]
+                lines = [f"• {p[:5]}*** → 🔑 OTP: <b>{c}</b>" for p, c in rows]
                 await update.message.reply_text("📡 Live Traffic:\n" + "\n".join(lines), parse_mode="HTML")
 
         elif text == "BALANCE":
@@ -204,15 +322,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"💰 Balance: {bal}")
 
         elif text == "CONTACT":
-            await update.message.reply_text("Support: @your_admin_username")
+            await update.message.reply_text(f"Support ({BRAND_NAME}): {CONTACT_HANDLE}")
 
         elif text == "WHATSAPP CHECKER":
-            await update.message.reply_text("চেক করার নাম্বার পাঠান (API যুক্ত করলে রেজাল্ট দেখাবে)।")
+            await update.message.reply_text("Send a phone number to check.")
 
 
 async def run_server():
     if not BOT_TOKEN or not DATABASE_URL:
-        raise RuntimeError("BOT_TOKEN এবং DATABASE_URL সেট করা আবশ্যক")
+        raise RuntimeError("BOT_TOKEN and DATABASE_URL are required.")
 
     init_db()
     tg_app = ApplicationBuilder().token(BOT_TOKEN).build()
@@ -241,7 +359,7 @@ async def run_server():
         if owner and owner[0]:
             await tg_app.bot.send_message(
                 chat_id=owner[0],
-                text=f"📩 OTP: <b>{code}</b>\nNumber: <code>{phone}</code>",
+                text=f"<code>{phone}</code>\n🔑 OTP: <b>{code}</b>",
                 parse_mode="HTML",
             )
         return web.json_response({"ok": True, "code": code})
