@@ -1,12 +1,15 @@
 import asyncio
+import io
 import os
 import re
 from aiohttp import web
+import aiohttp
 from telegram import (
     Update,
     ReplyKeyboardMarkup,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
+    InputFile,
 )
 from telegram.ext import (
     ApplicationBuilder,
@@ -18,7 +21,7 @@ from telegram.ext import (
 )
 import psycopg
 
-DEFAULT_BOT_TOKEN = "9000558651:AAHf1pl9VNkhfLzERBGIjwVik9vK03Mvkng"
+DEFAULT_BOT_TOKEN = "9000558651:AAEbRUKVJeWtIbx0oX_E5kc2BJsX0oSlYbM"
 DEFAULT_DATABASE_URL = (
     "postgresql://neondb_owner:npg_GBI7YjJWK8bq@ep-restless-violet-bjw1lp6n-pooler."
     "c-3.eu-west-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
@@ -29,7 +32,7 @@ DATABASE_URL = (os.getenv("DATABASE_URL") or DEFAULT_DATABASE_URL).strip()
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "Sms247_Sec_9821").strip()
 BRAND_NAME = os.getenv("BRAND_NAME", "SMS 247").strip()
 OTP_GROUP_URL = os.getenv("OTP_GROUP_URL", "https://t.me/+0g90OGMJiZA0OGVl").strip()
-CONTACT_HANDLE = os.getenv("CONTACT_HANDLE", "@your_admin_username").strip()
+CONTACT_HANDLE = os.getenv("CONTACT_HANDLE", "@Ktrahim99").strip()
 BANNER_URL = (
     os.getenv("BANNER_URL")
     or "https://raw.githubusercontent.com/jdjik/sms247/main/banner.jpg"
@@ -167,6 +170,23 @@ def render_assigned_message(country_code: str, phones: list[str]) -> tuple[str, 
     return "\n".join(lines), kb
 
 
+async def fetch_banner_input() -> InputFile | None:
+    if not BANNER_URL:
+        return None
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                BANNER_URL, timeout=aiohttp.ClientTimeout(total=15)
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.read()
+                    if data:
+                        return InputFile(io.BytesIO(data), filename="banner.jpg")
+    except Exception:
+        return None
+    return None
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     with get_conn() as conn:
@@ -176,9 +196,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     caption = f"<b>{BRAND_NAME}</b>\nWelcome, {user.first_name or 'User'}!"
-    if BANNER_URL:
+    banner = await fetch_banner_input()
+
+    if banner is not None:
         await update.message.reply_photo(
-            photo=BANNER_URL,
+            photo=banner,
             caption=caption,
             parse_mode="HTML",
             reply_markup=MAIN_MENU,
@@ -380,6 +402,7 @@ async def run_server():
     await site.start()
 
     await tg_app.initialize()
+    await tg_app.bot.delete_webhook(drop_pending_updates=True)
     await tg_app.start()
     await tg_app.updater.start_polling(drop_pending_updates=True)
 
