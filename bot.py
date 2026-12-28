@@ -42,9 +42,9 @@ BANNER_URL = (
 ).strip()
 PORT = int(os.getenv("PORT", "10000"))
 
-PANEL_LOGIN_URL = os.getenv("PANEL_LOGIN_URL", "https://imssms.org/login").strip()
-PANEL_SMS_URL = os.getenv("PANEL_SMS_URL", "https://imssms.org/cdrs").strip()
-PANEL_USER = os.getenv("Sandra123", "").strip()
+PANEL_LOGIN_URL = os.getenv("https://imssms.org/login", "https://imssms.org/login").strip()
+PANEL_SMS_URL = os.getenv("https://imssms.org/cdrs", "").strip()
+PANEL_USER = os.getenv(Sandra123", "").strip()
 PANEL_PASS = os.getenv("Sandra123", "").strip()
 PANEL_POLL_INTERVAL = int(os.getenv("PANEL_POLL_INTERVAL", "5"))
 
@@ -287,23 +287,21 @@ def assign_batch(user_id: int, username: str | None, platform: str, country_code
 
 def render_assigned_message(country_code: str, phones: list[str]) -> tuple[str, InlineKeyboardMarkup]:
     label = country_label(country_code)
+    phone_lines = "\n".join(f"🟢 <code>{p}</code>" for p in phones)
     text = (
         f"<b>{label} Number Assigned:</b>\n"
-        f"⏳ <i>Waiting for OTP...</i>"
+        f"{phone_lines}\n"
+        f"⏳ <i>Waiting for OTP...</i>\n"
+        f"<i>(Tap any number to copy)</i>"
     )
 
-    rows = []
-    for p in phones:
-        rows.append([InlineKeyboardButton(f"🟢 {p}", switch_inline_query_current_chat=p)])
-
-    copy_all_text = "\n".join(phones)
-    rows.append([InlineKeyboardButton("📋 Copy All", switch_inline_query_current_chat=copy_all_text)])
-    rows.append([
-        InlineKeyboardButton("🔁 Change Number", callback_data=f"change_num_{country_code}"),
-        InlineKeyboardButton("🌍 Change Country", callback_data="change_country"),
-    ])
-    rows.append([InlineKeyboardButton("👥 Otp Group", url=OTP_GROUP_URL)])
-
+    rows = [
+        [
+            InlineKeyboardButton("🔁 Change Number", callback_data=f"change_num_{country_code}"),
+            InlineKeyboardButton("🌍 Change Country", callback_data="change_country"),
+        ],
+        [InlineKeyboardButton("👥 Otp Group", url=OTP_GROUP_URL)],
+    ]
     return text, InlineKeyboardMarkup(rows)
 
 
@@ -312,25 +310,28 @@ async def log_assignment_to_group(bot, user, platform: str, country_code: str, p
         return
     mention = f"@{user.username}" if user.username else f'<a href="tg://user?id={user.id}">{user.first_name or "User"}</a>'
     lines = "\n".join(f"• <code>{p}</code>" for p in phones)
-    msg = await bot.send_message(
-        chat_id=OTP_GROUP_CHAT_ID,
-        text=(
-            f"📌 <b>Numbers Assigned</b>\n"
-            f"👤 User: {mention} (<code>{user.id}</code>)\n"
-            f"📲 Platform: <b>{platform.upper()}</b>\n"
-            f"🌍 Country: <b>{country_label(country_code)}</b>\n"
-            f"{lines}"
-        ),
-        parse_mode="HTML",
-    )
-    with get_conn() as conn:
-        conn.execute(
-            "UPDATE numbers SET group_msg_id = %s WHERE phone = ANY(%s)",
-            (msg.message_id, phones),
+    try:
+        msg = await bot.send_message(
+            chat_id=OTP_GROUP_CHAT_ID,
+            text=(
+                f"📌 <b>Numbers Assigned</b>\n"
+                f"👤 User: {mention} (<code>{user.id}</code>)\n"
+                f"📲 Platform: <b>{platform.upper()}</b>\n"
+                f"🌍 Country: <b>{country_label(country_code)}</b>\n"
+                f"{lines}"
+            ),
+            parse_mode="HTML",
         )
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE numbers SET group_msg_id = %s WHERE phone = ANY(%s)",
+                (msg.message_id, phones),
+            )
+    except Exception as exc:
+        print(f"[OTP_GROUP] log_assignment_to_group failed: {exc}")
 
 
-async def deliver_otp_to_group(bot, phone: str, code: str):
+async def deliver_otp(bot, phone: str, code: str):
     with get_conn() as conn:
         owner = conn.execute(
             """
@@ -352,7 +353,7 @@ async def deliver_otp_to_group(bot, phone: str, code: str):
     else:
         mention = "Unassigned"
 
-    text = (
+    group_text = (
         f"🔐 <b>OTP Received</b>\n"
         f"📞 Number: <code>{phone}</code>\n"
         f"🔑 Code: <b>{code}</b>\n"
@@ -362,7 +363,7 @@ async def deliver_otp_to_group(bot, phone: str, code: str):
     if OTP_GROUP_CHAT_ID:
         kwargs = {
             "chat_id": OTP_GROUP_CHAT_ID,
-            "text": text,
+            "text": group_text,
             "parse_mode": "HTML",
         }
         if group_msg_id:
@@ -371,7 +372,25 @@ async def deliver_otp_to_group(bot, phone: str, code: str):
             await bot.send_message(**kwargs)
         except Exception:
             kwargs.pop("reply_to_message_id", None)
-            await bot.send_message(**kwargs)
+            try:
+                await bot.send_message(**kwargs)
+            except Exception as exc:
+                print(f"[OTP_GROUP] deliver_otp failed: {exc}")
+
+    if owner_id:
+        inbox_text = (
+            f"📩 <b>New OTP Received</b>\n"
+            f"📞 Number: <code>{phone}</code>\n"
+            f"🔑 Code: <b>{code}</b>"
+        )
+        try:
+            await bot.send_message(
+                chat_id=owner_id,
+                text=inbox_text,
+                parse_mode="HTML",
+            )
+        except Exception as exc:
+            print(f"[INBOX] deliver_otp failed for {owner_id}: {exc}")
 
 
 async def fetch_banner_input() -> InputFile | None:
@@ -863,7 +882,7 @@ async def panel_otp_poller(tg_bot, poll_interval: int = 5):
                                 "INSERT INTO otps (phone, code, raw_msg) VALUES (%s, %s, %s)",
                                 (phone, code, msg),
                             )
-                        await deliver_otp_to_group(tg_bot, phone, code)
+                        await deliver_otp(tg_bot, phone, code)
 
                 if len(seen_keys) > 10000:
                     seen_keys.clear()
@@ -902,7 +921,7 @@ async def run_server():
                 (phone, code, raw_msg),
             )
 
-        await deliver_otp_to_group(tg_app.bot, phone, code)
+        await deliver_otp(tg_app.bot, phone, code)
         return web.json_response({"ok": True, "code": code})
 
     async def health(request: web.Request):
